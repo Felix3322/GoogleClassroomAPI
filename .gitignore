@@ -14,3 +14,7 @@ cookies.txt
 client_secret*.json
 token.json
 *.authorized_user.json
+# Left behind only if a save is interrupted; still a full sign-in state.
+*cookies*.txt.*
+# Browser profile made by `python -m google_classroom_api.login` (a full sign-in state).
+*.profile/

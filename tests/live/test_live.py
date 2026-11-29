@@ -8,8 +8,9 @@ throwaway objects you own:
     GCA_LIVE_FORM_ID    file id of a scratch Google Form owned by that account
                         (the part after /forms/d/ in its edit link); optional,
                         needed by the form-attachment test and by the opt-in
-                        web Forms tests (GCA_WEB_FORMS=1, expected to fail with
-                        exported cookies: Forms editing is bound to the device)
+                        web Forms tests (GCA_WEB_FORMS=1: they pass with cookies
+                        from `python -m google_classroom_api.login` and fail with
+                        cookies exported from an everyday Chrome)
     GCA_LIVE_COURSE_ID  numeric id of a scratch Classroom class it teaches
 
     pytest tests/live -k TestClassroom -v
@@ -23,6 +24,7 @@ students cannot see, and delete what they create; they leave one topic
 from __future__ import annotations
 
 import os
+import shutil
 import time
 
 import pytest
@@ -34,19 +36,22 @@ COOKIES = os.environ.get("GCA_COOKIE_FILE")
 FORM_ID = os.environ.get("GCA_LIVE_FORM_ID")
 COURSE_ID = os.environ.get("GCA_LIVE_COURSE_ID")
 
-# The web (cookie) backend only still works for Classroom. Google binds the
-# Docs/Forms session to the device, so exported cookies cannot drive the form
-# editor from a non-browser client (it is redirected to a read-only / login
-# page). The TestForm checks below therefore only pass when GCA_COOKIE_FILE is
-# somehow a live, device-bound session; they are opt-in via GCA_WEB_FORMS=1 and
-# are expected to fail with ordinary exported cookies. Use the OAuth forms
-# backend for anything headless (see tests/live/test_pipeline_live.py).
+# The Forms editor was refused with cookies exported from an everyday Chrome
+# (redirected to the read-only page or to sign-in) and works with the cookies
+# written by `python -m google_classroom_api.login`; both measured. The TestForm
+# checks are therefore opt-in via GCA_WEB_FORMS=1. They change the settings of
+# the form and put them back, and add and delete one question.
 WEB_FORMS = os.environ.get("GCA_WEB_FORMS") == "1"
 # Publishing notifies the students of the class, so those tests are opt-in.
 PUBLISH = os.environ.get("GCA_LIVE_PUBLISH") == "1"
 # The teacher-and-student loop needs a test student signed in in the same browser: the number
 # of that account in the web app's address bar (classroom.google.com/u/<n>/).
 STUDENT_ACCOUNT = os.environ.get("GCA_LIVE_STUDENT_ACCOUNT")
+# Link of any file in the teacher's own Drive, for the Drive-attachment test.
+DRIVE_FILE = os.environ.get("GCA_LIVE_DRIVE_FILE")
+# Renewing really changes the session token, and the newest cookies are written back to
+# GCA_COOKIE_FILE, so those tests are opt-in too.
+RENEW = os.environ.get("GCA_LIVE_RENEW") == "1"
 
 pytestmark = pytest.mark.skipif(not COOKIES, reason="set GCA_COOKIE_FILE to run against real Google")
 
@@ -61,8 +66,8 @@ def fresh(session: WebSession):
 
 
 @pytest.mark.skipif(not (FORM_ID and WEB_FORMS),
-                    reason="web Forms editing needs a device-bound browser session; set GCA_LIVE_FORM_ID "
-                           "and GCA_WEB_FORMS=1 to attempt it (exported cookies are expected to fail)")
+                    reason="web Forms editing needs cookies from the sign-in helper; set GCA_LIVE_FORM_ID "
+                           "and GCA_WEB_FORMS=1 to run it (cookies exported from Chrome are refused)")
 class TestForm:
     def test_settings_are_stored_by_google(self, session):
         before = fresh(session).settings()
@@ -343,6 +348,55 @@ class TestClassroom:
         finally:
             cls.delete_assignment(course, made["item_id"])
 
+    def test_lists_fetched_in_small_pages_equal_the_lists_fetched_at_once(self, session):
+        from google_classroom_api import Classroom
+        whole, paged, course = Classroom(session), Classroom(session), int(COURSE_ID)
+        made = [whole.create_assignment(course, f"gca live paging {n} {int(time.time())}", publish=False)["item_id"]
+                for n in range(3)]
+        try:
+            everything = whole.classwork(course)
+            calls = []
+            original = paged._c.call
+            paged._c.call = lambda rpc, *a, **k: (calls.append(rpc), original(rpc, *a, **k))[1]
+            paged._c.page_size = 2
+            assert paged.classwork(course) == everything
+            assert calls.count("dpT4Vd") > len(whole.topics(course)) + 1, "the section really took several calls"
+        finally:
+            for item in made:
+                whole.delete_assignment(course, item)
+
+    def test_the_question_switches_are_set_changed_alone_and_read_back(self, session):
+        from google_classroom_api import Classroom
+        cls, course = Classroom(session), int(COURSE_ID)
+        made = cls.create_question(course, f"gca live switches {int(time.time())}", show_classmates=False,
+                                   allow_edit=True, publish=False)
+        try:
+            row = cls.item(course, made["item_id"])
+            assert (row["show_classmates"], row["allow_edit"]) == (False, True)
+            cls.update_question(course, made["item_id"], show_classmates=True)
+            row = cls.item(course, made["item_id"])
+            assert (row["show_classmates"], row["allow_edit"]) == (True, True), "the other switch is kept"
+        finally:
+            cls.delete_question(course, made["item_id"])
+
+    @pytest.mark.skipif(not DRIVE_FILE, reason="set GCA_LIVE_DRIVE_FILE to the link of a file in the teacher's Drive")
+    def test_a_drive_file_is_attached_and_its_share_mode_changed(self, session):
+        from google_classroom_api import Classroom
+        cls, course = Classroom(session), int(COURSE_ID)
+        made = cls.create_assignment(course, f"gca live drive file {int(time.time())}",
+                                     drive_files=[(DRIVE_FILE, "copy")], publish=False)
+        try:
+            (attachment,) = cls.item(course, made["item_id"])["attachment_ids"]
+            modes = {share: cls._c.set_share_mode(course, int(made["item_id"]), int(attachment), DRIVE_FILE, share)
+                     for share in ("edit", "view", "copy")}
+            assert modes == {"edit": 3, "view": 2, "copy": 1}
+        finally:
+            cls.delete_assignment(course, made["item_id"])
+        with pytest.raises(WebProtocolError):
+            cls.create_assignment(course, "must not stay", drive_files=["https://example.com/not-a-drive-file"],
+                                  publish=False)
+        assert all(a["title"] != "must not stay" for a in cls.assignments(course))
+
     @pytest.mark.skipif(not PUBLISH, reason="publishing notifies the class's students; set GCA_LIVE_PUBLISH=1 "
                                             "only for a class that has no real students")
     def test_drafts_of_every_kind_are_published_as_they_are_and_deleted(self, session):
@@ -574,3 +628,71 @@ class TestTeacherAndStudent:
         from google_classroom_api import Classroom
         with pytest.raises(WebProtocolError):
             Classroom(WebSession.from_cookie_file(COOKIES), account=9).courses()
+
+
+@pytest.mark.skipif(not RENEW, reason="renewing changes the session token and rewrites GCA_COOKIE_FILE with the "
+                                      "newest cookies; set GCA_LIVE_RENEW=1 to allow it")
+class TestKeepAlive:
+    """Each test works on a copy and puts the copy back, so the newest token ends up in GCA_COOKIE_FILE."""
+
+    @pytest.fixture()
+    def copy(self, tmp_path):
+        path = str(tmp_path / "gca-cookies.txt")
+        shutil.copyfile(COOKIES, path)
+        an_hour_ago = time.time() - 3600
+        os.utime(path, (an_hour_ago, an_hour_ago))      # "not renewed for an hour"
+        yield path
+        shutil.copyfile(path, COOKIES)
+
+    def test_keep_alive_renews_a_file_left_alone_for_a_while_and_not_one_renewed_a_moment_ago(self, copy):
+        from google_classroom_api import Classroom
+        first = Classroom.from_cookie_file(copy, keep_alive=True)
+        assert os.path.getmtime(copy) < time.time() - 3000, "nothing is sent, so nothing is renewed, before the first call"
+        assert "@" in first.me()["email"]
+        written = os.path.getmtime(copy)
+        assert written > time.time() - 120, "the renewal ran before the first request and the cookies were saved"
+        assert "@" in Classroom.from_cookie_file(copy).me()["email"], "what was saved is a complete session"
+        Classroom.from_cookie_file(copy, keep_alive=True).me()
+        assert os.path.getmtime(copy) == written, "renewed a moment ago, so not again"
+
+    def test_the_renew_command_saves_the_file_and_reports_signed_in(self, copy):
+        from google_classroom_api import renew
+        said = []
+        assert renew.main([copy], say=said.append) == 0
+        assert len(said) == 1 and "signed in" in said[0]
+        assert os.path.getmtime(copy) > time.time() - 120
+
+    def test_a_reader_of_the_shared_file_survives_two_renewals_and_a_cut_off_copy_does_not(self, copy):
+        # Slow on purpose: Google refuses a renewal less than about a minute after the last one.
+        import http.cookiejar
+
+        from google_classroom_api import Classroom, ReauthRequired
+        reader = Classroom.from_cookie_file(copy)               # never renews, only follows the file
+        assert reader.courses()
+        jar = http.cookiejar.MozillaCookieJar(copy)
+        jar.load(ignore_discard=True, ignore_expires=True)
+        cut_off = Classroom(WebSession(jar))                    # the same cookies, with no file to follow
+        issued = 0
+        for attempt in range(6):
+            issued += WebSession.from_cookie_file(copy, save_back=True).renew()
+            if issued == 2:
+                break
+            time.sleep(62)
+        assert issued == 2, "two renewals were issued"
+        assert reader.courses(), "the reader took the renewed cookies from the file"
+        with pytest.raises(ReauthRequired):
+            cut_off.courses()                                   # two renewals behind: signed out
+
+    def test_the_renew_command_reports_cookies_google_does_not_know_as_signed_out(self, tmp_path):
+        import http.cookiejar
+
+        from google_classroom_api import renew
+        jar = http.cookiejar.MozillaCookieJar(COOKIES)
+        jar.load(ignore_discard=True, ignore_expires=True)
+        for cookie in jar:
+            cookie.value = "not-a-session"
+        path = str(tmp_path / "unknown-cookies.txt")
+        jar.save(path, ignore_discard=True, ignore_expires=True)
+        said = []
+        assert renew.main([path], say=said.append) == 1
+        assert "signed out" in said[0]

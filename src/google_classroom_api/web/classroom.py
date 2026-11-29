@@ -254,20 +254,33 @@ def question_block(choices: Sequence[str] = ()) -> list:
 
 
 def question_wrapper(item: list, points: int = 100, choices: Sequence[str] = (), *,
-                     due_ms: Optional[int] = None, due_has_time: int = 0) -> list:
-    """The envelope of a question: like an assignment's, with work type 2 and a question block."""
-    coursework = [due_ms, None, due_has_time if due_ms is not None else 0, points, 0, 1, [2],
+                     due_ms: Optional[int] = None, due_has_time: int = 0,
+                     show_classmates: bool = True, allow_edit: bool = False) -> list:
+    """The envelope of a question: an assignment's coursework block plus a question block.
+
+    The composer's checkboxes live in the coursework block (captured by ticking
+    them one at a time):
+
+    * slot 6 is ``[2]`` when students see each other's answers — "students can
+      reply to each other" on a short-answer question, "students can see the
+      class summary" on a multiple-choice one — and ``[1]`` when they do not;
+    * slot 4 is ``1`` when "students can edit their answer" is ticked.
+
+    The defaults are the composer's own: visible to classmates, no editing.
+    """
+    coursework = [due_ms, None, due_has_time if due_ms is not None else 0, points,
+                  1 if allow_edit else 0, 1, [2] if show_classmates else [1],
                   None, None, [None, 0], None, 0]
     return [[5, None, None, [item, coursework, question_block(choices)]]]
 
 
-def create_question_arguments(item: list, points: int = 100, choices: Sequence[str] = (), **due) -> list:
-    return [question_wrapper(item, points, choices, **due), READ_MASKS, None, [1, 1, 1],
+def create_question_arguments(item: list, points: int = 100, choices: Sequence[str] = (), **options) -> list:
+    return [question_wrapper(item, points, choices, **options), READ_MASKS, None, [1, 1, 1],
             None, None, None, None, None, [1, 1, None, 1]]
 
 
-def update_question_arguments(item: list, points: int = 100, choices: Sequence[str] = (), **due) -> list:
-    return [question_wrapper(item, points, choices, **due), UPDATE_MASKS, READ_MASKS, None, [1, 1, 1],
+def update_question_arguments(item: list, points: int = 100, choices: Sequence[str] = (), **options) -> list:
+    return [question_wrapper(item, points, choices, **options), UPDATE_MASKS, READ_MASKS, None, [1, 1, 1],
             None, None, None, None, None, None, [1, 1, None, 1]]
 
 
@@ -318,7 +331,8 @@ def entry_details(entry: list) -> dict:
     ``None`` / an empty list.
     """
     kind, stream = entry_kind_and_item(entry)
-    details: dict = {"points": None, "due": None, "due_has_time": False, "attachment_ids": [], "topic_id": None}
+    details: dict = {"points": None, "due": None, "due_has_time": False, "attachment_ids": [], "topic_id": None,
+                     "show_classmates": None, "allow_edit": None}
     if kind in (KIND_ASSIGNMENT, KIND_QUESTION):
         payload = entry[_KIND_SLOTS[kind][1]]
         block = payload[1] if len(payload) > 1 and isinstance(payload[1], list) else []
@@ -327,6 +341,9 @@ def entry_details(entry: list) -> dict:
             if block[0] is not None:
                 details["due"] = _EPOCH + timedelta(milliseconds=int(block[0]))
                 details["due_has_time"] = bool(block[2])
+            if kind == KIND_QUESTION and len(block) > 6:
+                details["show_classmates"] = block[6] == [2]
+                details["allow_edit"] = bool(block[4])
     body = stream[27][0] if len(stream) > 27 and stream[27] else None
     if body and len(body) > 4 and body[4]:
         details["attachment_ids"] = [str(attachment[1][1]) for attachment in body[4]]
@@ -355,6 +372,39 @@ LINK_KIND = 4
 def link_descriptor(url: str) -> list:
     """The 21-slot attachment descriptor the web app sends for a plain link."""
     return [None, None, url, LINK_KIND] + [None] * 16 + [1]
+
+
+# --- Drive files attached by the teacher ---------------------------------------------------
+#
+# Captured from the assignment composer: attaching a Google Doc sends n5QGnd with the
+# descriptor below, and the "file sharing" dropdown of the attachment sends oIjEHf with the
+# same descriptor, a different value in slot 14 and the attachment's id.
+#   slot 14 = [null, 2]  students can view the file (the composer's default)
+#             [null, 3]  students can edit the file
+#             [null, 1]  make a copy for each student
+
+SHARE_MODES = {"view": 2, "edit": 3, "copy": 1}
+
+
+def drive_file_descriptor(drive_id: str, mime_type: Optional[str], share: str = "view") -> list:
+    """The 21-slot descriptor of a Drive file attached to an assignment or a material."""
+    if share not in SHARE_MODES:
+        raise ValueError(f"share must be one of {sorted(SHARE_MODES)}")
+    return [None, None, drive_id, 2, mime_type] + [None] * 9 + [[None, SHARE_MODES[share]]] + [None] * 5 + [1]
+
+
+def attach_drive_file_arguments(course_id: int, item_id: int, drive_id: str, mime_type: Optional[str],
+                                share: str = "view") -> list:
+    """n5QGnd arguments that attach a Drive file to a stream item."""
+    return [[drive_file_descriptor(drive_id, mime_type, share), None, [[int(item_id), [int(course_id)]]]],
+            [_ATTACHMENT_MASK]]
+
+
+def share_mode_arguments(course_id: int, item_id: int, attachment_id: int, drive_id: str,
+                         mime_type: Optional[str], share: str) -> list:
+    """oIjEHf arguments that change how an attached Drive file is shared with students."""
+    return [[drive_file_descriptor(drive_id, mime_type, share), None,
+             [[int(item_id), [int(course_id)]], int(attachment_id)]], [[1, 1, 1]], [_ATTACHMENT_MASK]]
 
 
 # --- grading ----------------------------------------------------------------------------
@@ -663,7 +713,8 @@ def delete_comment_arguments(course_id: int, item_id: int, comment: dict) -> lis
 
 
 def list_comments_arguments(course_id: int, item_id: int, student_id: Optional[int] = None,
-                            include_deleted: bool = False, page_size: int = 100) -> list:
+                            include_deleted: bool = False, page_size: int = 100,
+                            page_token: Optional[str] = None) -> list:
     """sLc6hf arguments: the class comments of an item, or the private ones of one submission."""
     states = [COMMENT_LIVE, COMMENT_DELETED] if include_deleted else [COMMENT_LIVE]
     if student_id is None:
@@ -671,7 +722,7 @@ def list_comments_arguments(course_id: int, item_id: int, student_id: Optional[i
     else:
         query = [[None, None, states], None, None, [submission_ref(course_id, item_id, student_id)],
                  [_COMMENT_FLAG[COMMENT_PRIVATE]]]
-    return [[page_size, None, 1, 0], _COMMENT_MASK, query]
+    return [[page_size, page_token, 1, 0], _COMMENT_MASK, query]
 
 
 def parse_comment(record: list) -> dict:
@@ -723,8 +774,8 @@ COURSE_LIST_MASK = [1, 1, None, None, 1, 1, None, 1,
 COURSE_LIST_QUERY = [[None, [[1]]], None, None, [1, 2, 3], None, None, [1, 2]]
 
 
-def course_list_arguments() -> list:
-    return [[100, None, 1, 0], COURSE_LIST_MASK, COURSE_LIST_QUERY]
+def course_list_arguments(page_size: int = 100, page_token: Optional[str] = None) -> list:
+    return [[page_size, page_token, 1, 0], COURSE_LIST_MASK, COURSE_LIST_QUERY]
 
 
 # --- stream queries (pONvgf) ------------------------------------------------------------
@@ -741,8 +792,30 @@ def course_list_arguments() -> list:
 
 
 def stream_query_arguments(course_id: int, lifecycle: list, kinds: Optional[list], states: list,
-                           page_size: int = 100) -> list:
-    return [[page_size, None, 1, 0], READ_MASKS, [[lifecycle, [[int(course_id)]], kinds, states]]]
+                           page_size: int = 100, page_token: Optional[str] = None) -> list:
+    return [[page_size, page_token, 1, 0], READ_MASKS, [[lifecycle, [[int(course_id)]], kinds, states]]]
+
+
+# --- paging -----------------------------------------------------------------------------
+#
+# Every list call starts with [pageSize, pageToken, n, 0] and answers ["tag", paging, rows]
+# where paging is [false] on the last page and [true, ["<token>"]] when there is more.
+# Replayed on a list whose content was known: sending that token in slot 1 returns exactly the
+# next page (a page size of 2 walked the whole list; other places for the token were refused
+# or returned page one again).
+
+def next_page_token(result: Any) -> Optional[str]:
+    """The token of the following page in a list reply, or None on the last page."""
+    paging = result[1] if isinstance(result, list) and len(result) > 1 and isinstance(result[1], list) else None
+    if not paging or paging[0] is not True:
+        return None
+    try:
+        token = paging[1][0]
+    except (IndexError, TypeError):
+        token = None
+    if not isinstance(token, str) or not token:
+        raise WebProtocolError("the list says there is more but gives no page token")
+    return token
 
 
 class StreamItemRejected(WebProtocolError):
@@ -796,6 +869,9 @@ class ClassroomWeb:
     URLs have no such part and Google uses the default account, number 0
     (replayed: an export with accounts 0, 2 and 3 acted as 0).
     """
+
+    #: Rows asked for per call; lists longer than this are fetched page by page.
+    page_size = 100
 
     def __init__(self, session: WebSession, *, language: str = "en", account: Optional[int] = None) -> None:
         self._s = session
@@ -864,6 +940,18 @@ class ClassroomWeb:
             raise WebProtocolError(f"{rpc_id} failed: HTTP {response.status_code}")
         return parse_batchexecute(response.text, rpc_id)
 
+    def all_pages(self, rpc_id: str, arguments_for: Any) -> list:
+        """The rows of every page of a list. ``arguments_for(page_token)`` builds one call."""
+        rows: list = []
+        token: Optional[str] = None
+        for _ in range(10000):
+            result = self.call(rpc_id, arguments_for(token))
+            rows += list(result[2]) if len(result) > 2 and result[2] else []
+            token = next_page_token(result)
+            if token is None:
+                return rows
+        raise WebProtocolError(f"{rpc_id} kept returning page tokens")
+
     def write_item(self, rpc_id: str, arguments: Any) -> Any:
         """A create (n5NjMc) or update (F7Tqub) of a stream item, with its status checked."""
         result = self.call(rpc_id, arguments)
@@ -874,8 +962,8 @@ class ClassroomWeb:
 
     def list_topics(self, course_id: int) -> list[dict]:
         """Replayed."""
-        result = self.call("ZZFlc", [[100, None, 1, 0], [1, 1, 1], [[[[int(course_id)]]]]])
-        rows = result[2] if len(result) > 2 and result[2] else []
+        rows = self.all_pages("ZZFlc", lambda token: [[self.page_size, token, 1, 0], [1, 1, 1],
+                                                      [[[[int(course_id)]]]]])
         return [{"topic_id": row[0][0], "name": row[1], "updated_ms": row[2]} for row in rows]
 
     def create_topic(self, course_id: int, name: str) -> dict:
@@ -991,9 +1079,9 @@ class ClassroomWeb:
         self.delete_item(course_id, item_id, KIND_QUESTION)
 
     @staticmethod
-    def _rows(result: Any, topic_id: Optional[str] = None) -> list[dict]:
+    def _rows(entries: list, topic_id: Optional[str] = None) -> list[dict]:
         rows = []
-        for entry in (result[2] if len(result) > 2 and result[2] else []):
+        for entry in entries:
             try:
                 kind, stream = entry_kind_and_item(entry)
                 details = entry_details(entry)
@@ -1005,17 +1093,12 @@ class ClassroomWeb:
                        "attachment_ids": details["attachment_ids"]}
                 if kind == KIND_QUESTION:
                     row["choices"] = entry_choices(entry)
+                    row["show_classmates"] = details["show_classmates"]
+                    row["allow_edit"] = details["allow_edit"]
                 rows.append(row)
             except (IndexError, TypeError) as exc:
                 raise WebProtocolError(f"unexpected stream item: {exc!r}") from exc
         return rows
-
-    @staticmethod
-    def _refuse_more(result: Any, what: str) -> None:
-        more = result[1] if len(result) > 1 and isinstance(result[1], list) else [False]
-        if more and more[0] is True:
-            raise WebProtocolError(f"{what} has more than 100 items; "
-                                   "paging past the first 100 has not been reverse-engineered")
 
     def list_classwork(self, course_id: int) -> list[dict]:
         """Everything on the Classwork page (assignments, materials, drafts), by topic. Replayed.
@@ -1030,9 +1113,9 @@ class ClassroomWeb:
                                         for t in self.list_topics(cid)]
         rows = []
         for ref, flag, topic_id in sections:
-            result = self.call("dpT4Vd", [[100, None, 2, 0], [cid], ref, flag, 2, READ_MASKS])
-            self._refuse_more(result, "a Classwork section")
-            rows += self._rows(result, topic_id)
+            entries = self.all_pages("dpT4Vd", lambda token, ref=ref, flag=flag: [
+                [self.page_size, token, 2, 0], [cid], ref, flag, 2, READ_MASKS])
+            rows += self._rows(entries, topic_id)
         return rows
 
     def get_item(self, course_id: int, item_id: int) -> Optional[dict]:
@@ -1060,7 +1143,8 @@ class ClassroomWeb:
 
     def create_question(self, course_id: int, question: str, *, choices: Sequence[str] = (),
                         instructions: str = "", points: int = 100, topic_id: Optional[str] = None,
-                        due: Optional[datetime] = None, due_has_time: bool = True) -> dict:
+                        due: Optional[datetime] = None, due_has_time: bool = True,
+                        show_classmates: bool = True, allow_edit: bool = False) -> dict:
         """Create a draft question: short answer, or multiple choice when ``choices`` is given.
 
         The composer creates a short-answer draft and switches it with an
@@ -1069,14 +1153,16 @@ class ClassroomWeb:
         item = stream_item(int(course_id), question, instructions=instructions, state=STATE_DRAFT,
                            topic_id=topic_id)
         due_ms, flag = due_fields(due, due_has_time)
-        arguments = create_question_arguments(item, points, choices, due_ms=due_ms, due_has_time=flag)
+        arguments = create_question_arguments(item, points, choices, due_ms=due_ms, due_has_time=flag,
+                                              show_classmates=show_classmates, allow_edit=allow_edit)
         return self._item_summary(self.write_item("n5NjMc", arguments))
 
     def update_question(self, course_id: int, item_id: int, question: str, *,
                         choices: Sequence[str] = (), instructions: str = "", points: int = 100,
                         attachment_ids: Sequence[int] = (),
                         topic_id: Optional[str] = None, due: Optional[datetime] = None,
-                        due_has_time: bool = True, publish: bool = False) -> dict:
+                        due_has_time: bool = True, publish: bool = False,
+                        show_classmates: bool = True, allow_edit: bool = False) -> dict:
         """Rewrite a question; with ``publish`` it is asked to the class. Replayed.
 
         Like every update, this sends the whole item: what is not passed is cleared.
@@ -1085,7 +1171,8 @@ class ClassroomWeb:
                            state=STATE_PUBLISHED if publish else STATE_DRAFT,
                            attachment_ids=[int(a) for a in attachment_ids], topic_id=topic_id)
         due_ms, flag = due_fields(due, due_has_time)
-        arguments = update_question_arguments(item, points, choices, due_ms=due_ms, due_has_time=flag)
+        arguments = update_question_arguments(item, points, choices, due_ms=due_ms, due_has_time=flag,
+                                              show_classmates=show_classmates, allow_edit=allow_edit)
         return self._item_summary(self.write_item("F7Tqub", arguments))
 
     # --- materials and announcements ------------------------------------------------
@@ -1110,9 +1197,8 @@ class ClassroomWeb:
 
     def query_stream(self, course_id: int, lifecycle: list, kinds: Optional[list], states: list) -> list[dict]:
         """Stream items matching a pONvgf filter (see :func:`stream_query_arguments`)."""
-        result = self.call("pONvgf", stream_query_arguments(course_id, lifecycle, kinds, states))
-        self._refuse_more(result, "the stream")
-        return self._rows(result)
+        return self._rows(self.all_pages("pONvgf", lambda token: stream_query_arguments(
+            course_id, lifecycle, kinds, states, self.page_size, token)))
 
     def list_stream(self, course_id: int) -> list[dict]:
         """Published items of every kind, newest first: what is on the Stream page. Replayed.
@@ -1132,9 +1218,8 @@ class ClassroomWeb:
 
     def list_courses(self) -> list[dict]:
         """The signed-in user's courses, as the home page lists them at start-up."""
-        result = self.call("gXtzob", course_list_arguments())
         rows = []
-        for course in (result[2] if len(result) > 2 and result[2] else []):
+        for course in self.all_pages("gXtzob", lambda token: course_list_arguments(self.page_size, token)):
             try:
                 rows.append({"course_id": str(course[0][0]), "name": course[5],
                              "section": course[8] if len(course) > 8 else None})
@@ -1182,9 +1267,9 @@ class ClassroomWeb:
                       include_deleted: bool = False) -> list[dict]:
         """The class comments of an item, or the private ones of one submission, newest first
         (the order the server lists them in). Replayed."""
-        result = self.call("sLc6hf", list_comments_arguments(course_id, item_id, student_id, include_deleted))
-        self._refuse_more(result, "the comment list")
-        return [parse_comment(record) for record in (result[2] if len(result) > 2 and result[2] else [])]
+        records = self.all_pages("sLc6hf", lambda token: list_comments_arguments(
+            course_id, item_id, student_id, include_deleted, self.page_size, token))
+        return [parse_comment(record) for record in records]
 
     def delete_comment(self, course_id: int, item_id: int, comment_id: str,
                        student_id: Optional[int] = None) -> dict:
@@ -1325,10 +1410,8 @@ class ClassroomWeb:
         a record once something happened to their work (here: a draft grade), so
         students who were merely assigned the work are absent.
         """
-        result = self.call("Zj93ge", [[100, None, 1, 0], _GRADE_READ_MASK,
-                                      [None, [[int(item_id), [int(course_id)]]]], 0])
-        self._refuse_more(result, "the submission list")
-        return list(result[2]) if len(result) > 2 and result[2] else []
+        return self.all_pages("Zj93ge", lambda token: [
+            [self.page_size, token, 1, 0], _GRADE_READ_MASK, [None, [[int(item_id), [int(course_id)]]]], 0])
 
     def list_submissions(self, course_id: int, item_id: int) -> list[dict]:
         """Submission records of one assignment as plain fields (see :func:`parse_submission`)."""
@@ -1374,6 +1457,7 @@ class ClassroomWeb:
         """Ask Classroom what a pasted link is. A Forms link comes back as a Form."""
         row = self.call("u1xGoc", [url])[1]
         return {"title": row[0], "drive_id": row[2], "kind": row[3],
+                "mime_type": row[4] if len(row) > 4 else None,
                 "url": row[6] if len(row) > 6 else None, "is_form": row[3] == DRIVE_KIND_FORM}
 
     def attach_drive_item(
@@ -1390,6 +1474,36 @@ class ClassroomWeb:
         result = self.call("n5QGnd", arguments)
         try:
             return result[2][1]
+        except (IndexError, TypeError) as exc:
+            raise WebProtocolError(f"unexpected attachment reply: {exc!r}") from exc
+
+    def attach_drive_file(self, course_id: int, item_id: int, file: str, share: str = "view") -> str:
+        """Attach a file from the teacher's Drive (a Doc, Slides, Sheet, PDF, …) and return the
+        attachment id. ``file`` is the file's link; ``share`` is ``"view"``, ``"edit"`` or
+        ``"copy"`` (a copy for each student). Replayed.
+
+        Classroom is asked what the link is first (u1xGoc), which gives the Drive
+        id and the type. As with every attachment, list the id in the next update.
+        """
+        found = self.resolve_link(file)
+        if found["kind"] != DRIVE_KIND_FILE or not found["drive_id"]:
+            raise WebProtocolError("Classroom did not recognise the link as a Drive file "
+                                   "(a Google Form is attached with form_url instead)")
+        result = self.call("n5QGnd", attach_drive_file_arguments(course_id, item_id, found["drive_id"],
+                                                                 found["mime_type"], share))
+        try:
+            return result[2][1]
+        except (IndexError, TypeError) as exc:
+            raise WebProtocolError(f"unexpected attachment reply: {exc!r}") from exc
+
+    def set_share_mode(self, course_id: int, item_id: int, attachment_id: int, file: str, share: str) -> int:
+        """Change how an attached Drive file is shared with students; returns the mode the server
+        reports back (2 view, 3 edit, 1 copy). Replayed."""
+        found = self.resolve_link(file)
+        result = self.call("oIjEHf", share_mode_arguments(course_id, item_id, attachment_id, found["drive_id"],
+                                                         found["mime_type"], share))
+        try:
+            return result[0][14][1]
         except (IndexError, TypeError) as exc:
             raise WebProtocolError(f"unexpected attachment reply: {exc!r}") from exc
 

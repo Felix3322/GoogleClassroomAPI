@@ -3,23 +3,24 @@
 用 Python 按老师的思路操作 Google Classroom:课程、学生、主题、作业、提问、资料、公告、评分。
 也能以学生的身份交作业和答题,所以"老师发布 → 学生完成 → 老师读到答案 → 发还成绩"这一整圈可以全程用代码跑。
 
-**只需要老师浏览器里导出的 Cookie**:不用 OAuth 客户端,不用 Google Cloud 项目,运行时也不需要浏览器。
+**只需要账号的 Cookie**(在库打开的窗口里登录一次,或者从日常用的 Chrome 导出):不用 OAuth 客户端,不用 Google Cloud 项目,运行时也不需要浏览器。
 Google 网页端内部的协议(RPC 编号、位置数组、字段掩码、会话参数)都封装在库里。
 
 > **非官方。** 本库调用的是 Google Classroom 网页应用自己使用的私有接口,是逆向得到的。
 > Google 没有为它们提供文档,也不承诺兼容,随时可能失效;自动化调用也可能不符合 Google 的服务条款。
 > 请先用测试账号和测试班级,风险自担。本项目与 Google 无关。
 
-**目录**:[配置](#配置) · [使用](#使用) · [学生这一侧](#学生这一侧和完整的一轮) · [返回值速查](#返回值速查) · [出错时](#出错时) ·
+**目录**:[配置](#配置) · [让登录一直有效](#让登录一直有效) · [使用](#使用) · [学生这一侧](#学生这一侧和完整的一轮) ·
+[Google 表单](#google-表单题目和每道题的作答) · [返回值速查](#返回值速查) · [出错时](#出错时) ·
 [验证到什么程度](#验证到什么程度) · [做不了的和还没做的](#做不了的和还没做的以及原因) · [测试](#测试)
 
 ## 配置
 
-整个流程只有一条线:在已登录的 Chrome 里把 Cookie 导出成一个文件,之后你的程序拿着这个文件直接和 Classroom 通信。
+整个流程只有一条线:拿到一份 Cookie 文件,之后你的程序拿着这个文件直接和 Google 通信。
 
 ```mermaid
 flowchart LR
-    A["Chrome<br/>已登录老师账号"] -- "导出扩展,点一下" --> B["gca-cookies.txt"]
+    A["在库打开的窗口里登录一次<br/>或 从日常用的 Chrome 导出"] --> B["gca-cookies.txt"]
     B --> C["你的 Python 程序<br/>+ GoogleClassroomAPI"]
     C -- "和网页端相同的请求" --> D["classroom.google.com"]
 ```
@@ -27,7 +28,7 @@ flowchart LR
 ### 第 1 步:准备
 
 - Python 3.10 或更高。
-- Chrome,并且已经登录老师的 Google 账号(打开 <https://classroom.google.com> 能看到自己的班)。
+- Chrome(办法 A 也可以用 Chromium 或 Brave)。
 - 强烈建议先建一个**测试班**,拉一个测试学生账号进去。下面的例子都可以先在测试班里跑。
 
 ### 第 2 步:安装
@@ -44,10 +45,42 @@ pip install -e .
 pip install git+https://github.com/Felix3322/GoogleClassroomAPI.git
 ```
 
-不过第 3 步要用的导出扩展在仓库的 `tools/cookie-export/` 目录里,所以仓库还是得下载一次。
+办法 B 要用的导出扩展在仓库的 `tools/cookie-export/` 目录里,用办法 B 的话仓库还是得下载一次。
 
-### 第 3 步:导出 Cookie
+### 第 3 步:取得 Cookie
 
+有两种办法。得到的是同一种文件,库的用法完全一样;差别在这份登录能用多久、能做什么(下表除了写着"没有测过"的那一格,都是实测):
+
+| | 办法 A:在库打开的窗口里登录 | 办法 B:从日常用的 Chrome 导出 |
+|---|---|---|
+| 操作 | 运行一条命令,在弹出的窗口里登录一次 | 装仓库自带的扩展,点一下;用的是现成的登录 |
+| 能用多久 | 放了 19 个小时没动,仍然能用(更久的没有测到) | 大约两小时 |
+| 能不能续期 | 能,见[让登录一直有效](#让登录一直有效) | 不能 |
+| Google 表单的题目和作答 | 能读写 | 被拒绝 |
+| 几个账号放在一个文件里 | 没有测过 | 可以,用 `account=` 选 |
+
+需要长时间运行、或者要读表单,用办法 A;只是临时跑一下,办法 B 最省事。
+
+#### 办法 A:让库开一个登录窗口
+
+```bash
+python -m google_classroom_api.login gca-cookies.txt
+```
+
+这条命令用一份**单独的浏览器资料**打开一个窗口(依次找 Chrome、Chromium、Brave,也可以用 `--browser` 指定),停在 Google 的登录页。
+你自己在里面登录(密码和验证码程序不碰、也看不到),等 Classroom 出来后**关掉窗口**,这次登录的 Cookie 就写进了 `gca-cookies.txt`。
+除了这一次登录,之后运行不需要浏览器。
+
+- 那份浏览器资料放在 Cookie 文件旁边的 `gca-cookies.txt.profile` 文件夹里(可以用 `--profile` 换地方)。
+  它和 Cookie 文件一样等于登录状态,要同样保管;不想留着可以删掉,删的只是本机上的文件。
+- 为什么它比导出的耐用:日常用的 Chrome 会把 Google 登录**绑定到这台设备**(Google 公开的设计,叫 Device Bound Session Credentials)。
+  从它导出的文件里带着只有几分钟有效期的令牌(`__Secure-1PSIDRTS`),按这个设计只有那个 Chrome 能换新的。
+  这个窗口启动时关掉了设备绑定,实测得到的文件里没有这种令牌。
+- 只验证过 Windows 上的 Chrome、窗口里登录一个账号的情况。
+
+#### 办法 B:用扩展从日常用的 Chrome 导出
+
+前提是这个 Chrome 已经登录老师的 Google 账号(打开 <https://classroom.google.com> 能看到自己的班)。
 Google 的登录 Cookie 网页脚本读不到,只能用浏览器扩展导出。仓库自带一个很小的扩展,它只在本机读 Cookie、写成文件,不联网
 (代码只有一个文件:`tools/cookie-export/background.js`,可以自己看)。
 
@@ -63,7 +96,7 @@ Google 的登录 Cookie 网页脚本读不到,只能用浏览器扩展导出。�
 | 黄色 `!` | 文件写了,但登录不完整;在这个 Chrome 里把账号重新登录好,再导一次 |
 | 红色 `0` 或 `err` | 什么都没读到 |
 
-扩展装一次就行,以后每次重新导出只需要第 3、4 两步。
+扩展装一次就行,以后每次重新导出只需要点一下图标。
 
 > **这个 Chrome 同时登录了好几个 Google 账号时**,导出的文件里包含所有这些账号。库默认用 0 号账号;
 > 要用别的账号,打开时传 `account=<序号>`,序号就是该账号的 Classroom 地址栏里 `/u/` 后面的数字
@@ -87,20 +120,63 @@ listed:   [{'item_id': '…', 'kind': 'assignment', 'title': 'GoogleClassroomAPI
 deleted:  True
 ```
 
-如果报 `ReauthRequired`,说明 Cookie 没导完整或已经过期,回到第 3 步重新导出。
+如果报 `ReauthRequired`,说明 Cookie 不完整或已经过期,回到第 3 步重新取得一份。
 
-### Cookie 的保管和有效期
+### Cookie 的保管
 
 - **这个文件等于账号的完整登录状态**(不只是 Classroom),拿到它的人就等于登录了这个账号。请当密码保管,不要发给别人,
-  不要提交进任何仓库(本仓库的 `.gitignore` 已经排除了 `*cookies*.txt`)。
-- 想让一份已经导出的文件作废:在浏览器里退出这个 Google 账号。按 Google 的机制,退出会让这次登录的 Cookie 一并失效
+  不要提交进任何仓库。办法 A 留下的 `.profile` 文件夹也一样。本仓库的 `.gitignore` 已经排除了 `*cookies*.txt` 和 `*.profile/`。
+- 想让一份文件作废:在浏览器里退出这个 Google 账号。按 Google 的机制,退出会让这次登录的 Cookie 一并失效
   (这一点本项目没有专门实测过)。
-- **导出的 Cookie 大约两小时后失效**,而浏览器里的账号仍然是登录状态(浏览器会不断换新的会话令牌,导出的快照跟不上)。
-  实测过两份:一份是用了大约两小时后发现失效;另一份每 10 分钟检查一次,导出后约 113 分钟时还能用,约 123 分钟时已经失效。
+
+### 两种 Cookie 各能用多久
+
+**办法 B 导出的:大约两小时,续不了。**
+
+- 浏览器里的账号一直是登录状态,但导出的那份快照大约两小时后失效。计过时的有两份:一份在导出后约 113 分钟时还能用,约 123 分钟时已经失效;
+  另一份约 93 分钟时还能用,约 113 分钟时已经失效。更早还有一份也是用了大约两小时后失效(没有计时)。
   失效后库会抛出 `ReauthRequired`,重新导出一份(点一下扩展)即可。
-- **没有办法在浏览器之外给它续期。** 对照实验:同一份导出复制成两份,一份每 10 分钟按浏览器的做法请求一次新令牌
-  (`WebSession.renew()`),另一份从不续。失效之前续了 12 次,请求都被接受,但一次新令牌也没发下来,两份在同一次检查时都已失效。
-  所以需要长时间运行的程序,只能定期重新导出。`renew()` 和 `renew_every=` 仍留在库里,但不要指望它们。
+- 在浏览器之外没法给它续期。对照实验:同一份导出复制成两份,一份每 10 分钟按浏览器的做法请求一次新令牌,另一份从不续。
+  失效之前续了 12 次,请求都被接受,但一次新令牌也没发下来,两份在同一次检查时都已失效。
+
+**办法 A 登录窗口得到的:耐用得多,而且能续期。**
+
+- 一份登录之后放了 19 个多小时,期间没有续期、也没有被使用,拿出来仍然能用。不续期最久能撑多久,没有测到。
+- 对它续期是有效的:彼此间隔 57 秒到 12 分半的 14 次续期请求,每一次都发下了新的会话令牌(`__Secure-1PSIDTS`)。
+- **续期之后,只有最新的令牌和它的上一个还有效。** 被换下来的那个令牌,只要没有再续期就一直能用(观察了 12 分钟);
+  再续一次,它立刻失效(3 秒后的检查就已经被登出),而且救不回来:拿它去续期被拒绝,访问 Classroom 被送去登录页。
+- 续得太密会被 Google 拒绝(HTTP 429):距上一次续期 3 秒、4 秒、24 秒时被拒,57 秒时成功。被拒对现有的令牌没有影响。
+- 靠续期一共能连续用多少天,还没有数据:续期只连续观察了一个小时左右。
+
+### 让登录一直有效
+
+只对办法 A 取得的 Cookie 有意义。打开时加一个参数:
+
+```python
+from google_classroom_api import Classroom
+
+cls = Classroom.from_cookie_file("gca-cookies.txt", keep_alive=True)
+```
+
+加了 `keep_alive=True` 之后,每次发请求之前库会看一眼这个文件:距上一次续期超过 10 分钟,就先续一次,并把新的 Cookie **写回这个文件**。
+"上一次续期"以文件的修改时间为准,所以每次只跑几秒钟的脚本也能用。
+
+程序可能很久都不运行一次时,可以让系统的计划任务(cron、任务计划程序)定时续;这样做是否必要还没有数据,见上一节:
+
+```bash
+python -m google_classroom_api.renew gca-cookies.txt               # 续一次就退出
+python -m google_classroom_api.renew gca-cookies.txt --every 10    # 一直运行,每 10 分钟续一次
+```
+
+第一条命令的退出码:0 仍然登录着,1 已经被登出(要重新登录),2 没能判断(比如断网)。
+
+因为只有最新的两个令牌有效,续期的时候要守三条规矩:
+
+- **只留一份文件,所有程序都读它。** 续期的程序会把新 Cookie 写回去;读同一个文件的其他程序(开没开 `keep_alive` 都一样)
+  下一次发请求之前会发现文件变了,自动换上新的。
+- **不要把文件复制到别处各自续期。** 一边续过两次,另一边手里的那份就作废了。
+- **续期之后,登录窗口那份浏览器资料里的登录就过期了**(实测:再打开它,停在"选择账号"的页面)。以后想重新登录或换账号,
+  再运行一次登录命令,在窗口里重新登录。窗口关掉时如果里面不是已登录的状态,命令会报错,不会动原来的 Cookie 文件。
 
 ## 使用
 
@@ -157,6 +233,7 @@ a = cls.create_assignment(
     due=datetime.now(timezone.utc) + timedelta(days=7),           # 截止时间,必须带时区
     form_url="https://docs.google.com/forms/d/<表单文件 id>/edit",   # 可选:附一份 Google 表单
     link_urls=["https://example.com/reading"],                    # 可选:附普通链接
+    # drive_files=[("https://docs.google.com/document/d/<文件 id>/edit", "copy")],   # 可选:附云端硬盘里的文件,见下
     publish=False,                                                # 先存草稿
 )
 # a == {"item_id": "…", "course_id": "…", "title": "第 12 课 分数", "state": 3}     state: 2 已发布,3 草稿
@@ -175,6 +252,8 @@ cls.delete_assignment(course, a["item_id"])
 - **表单链接要用带文件 id 的那种**:`https://docs.google.com/forms/d/<文件 id>/edit`,就是编辑表单时地址栏里的链接。
   实测 Classroom 不把公开填写链接(`…/forms/d/e/…/viewform`)认作表单,只当普通网页;传了这种链接库会报错并说明原因,
   不会悄悄把表单当成普通链接附上去,也不会留下半成品草稿。
+- **附云端硬盘里的文件**(文档、幻灯片、表格、PDF……)用 `drive_files`,每一项是文件的链接,或者 `(链接, 共享方式)`:
+  `"view"` 学生可查看(默认)、`"edit"` 学生可编辑、`"copy"` 给每位学生各做一份副本。`create_material` 也有这个参数。
 - 只要日期、不要具体时间的截止日期:传当天 23:59(老师所在时区)那一刻,并加上 `due_has_time=False`。
 - 发给**指定的几个学生**还做不了,见[做不了的和还没做的](#做不了的和还没做的以及原因);传 `student_ids` 会直接报错,不会误发给全班。
 
@@ -186,10 +265,16 @@ s = cls.create_question(course, "用一句话说明什么是约分。", publish=
 
 cls.update_question(course, s["item_id"], choices=["会", "不会"])     # 改成单选题,其余保留
 cls.questions(course)                                                # 每条带 "choices":单选题是选项列表,简答题是 None
+cls.update_question(course, s["item_id"], show_classmates=False)     # 学生互相看不到答案 / 看不到全班汇总
 cls.publish(course, q["item_id"])
 cls.delete_question(course, q["item_id"])
 cls.delete_question(course, s["item_id"])
 ```
+
+提问有两个开关,对应编辑器里的勾选项,`create_question` 和 `update_question` 都能传:
+
+- `show_classmates`(默认开):简答题是"学生可以相互回复"(能看到并回复别人的答案),单选题是"学生可以查看全班回答摘要"。
+- `allow_edit`(默认关):"学生可以修改回答",用于简答题。
 
 ### 资料
 
@@ -282,7 +367,8 @@ teacher.delete_question(course, ask["item_id"])
 - 学生可以加的附件:链接(`add_link`)、新建的 Google 文件(`add_new_file`,`"doc"` 文档 / `"slides"` 幻灯片 / `"sheet"` 表格 /
   `"drawing"` 绘图;`add_new_doc` 是文档的简写)、云端硬盘里已有的文件(`add_drive_file`,传文件 id)。`remove_attachment` 按附件 id 移除。
 - **从电脑上传文件做不了**:网页端的"文件"选项打开的是 Google 云端硬盘自己的上传窗口,文件先传到云端硬盘,Classroom 只拿到文件 id;
-  而导出的 Cookie 在浏览器之外进不了云端硬盘(实测被要求重新登录)。文件如果已经在学生的云端硬盘里,用 `add_drive_file` 按 id 附上即可。
+  而办法 B 导出的 Cookie 在浏览器之外进不了云端硬盘(实测被要求重新登录)。办法 A 取得的 Cookie 能打开云端硬盘,
+  但上传用的请求还没有抓,所以也还没做。文件如果已经在学生的云端硬盘里,用 `add_drive_file` 按 id 附上即可。
 - 附件要在上交之前加:实测交了之后再加会被服务器拒绝,先 `unsubmit` 才行。
 - `add_drive_file` 只能加学生自己还能编辑的文件;已经随别的作业交上去的文件实测会被拒绝。
 - 老师在学生上交之前就能读到他已经加上的附件。
@@ -321,6 +407,37 @@ cls.set_missing_work_grade(course, enabled=True, percent=50)       # 缺交的�
 cls.set_missing_work_grade(course, enabled=before["enabled"], percent=before["percent"])   # 改回去
 ```
 
+### Google 表单:题目和每道题的作答
+
+表单里的题目和作答不归 Classroom 管,走的是表单编辑器自己的私有接口。库里对应的是 `google_classroom_api.web.FormsWeb`,
+还没有并进 `Classroom` 这个对象。
+
+> **这一部分只对[办法 A(登录窗口)](#办法-a让库开一个登录窗口)取得的 Cookie 有效。**
+> 用扩展从日常 Chrome 导出的 Cookie,表单不认(实测:以表单主人的身份打开编辑页,被退回到公开填写页)。
+
+```python
+from google_classroom_api.web import FormsWeb, WebSession
+
+form = FormsWeb(WebSession.from_cookie_file("gca-cookies.txt")).open("<表单文件 id>")   # 编辑链接里 /forms/d/ 后面那一段
+
+for q in form.questions():                          # 每道题;设了答案的测验题还带分值和正确答案
+    print(q["question_id"], q["kind"], q["title"], q["options"], q["points"], q["correct"])
+
+titles = {str(q["question_id"]): q["title"] for q in form.questions()}
+for entry in form.list_responses():                 # 每份作答一条:{"response_id", "email", "submitted_ms"}
+    response = form.get_response(entry["response_id"])
+    for question_id, answer in response["answers"].items():        # 没答的题不出现
+        print(response["email"], titles[question_id], answer)      # answer 是列表
+    print(response["total"])                        # 测验的总分 {"max_points", "earned_points"}
+```
+
+- `kind` 是 `"short"`(简答)、`"long"`(段落)、`"single"`(单选)、`"multiple"`(多选);别的题型会显示成 `"type-<数字>"`。
+- `get_response()` 还带 `"scores"`:每道题的满分和得分,键同样是题目的 `question_id`(字符串)。
+- 同一个对象也能改表单:`add_question` / `replace_question` / `move_item` / `delete_item` 增删改题,
+  `set_quiz` / `set_after_submit` / `set_responder` 改测验和作答设置。这些和上面的读取都有真机测试(`tests/live` 里的 `TestForm`)。
+- 没验证到的:测试表单里只有表单主人自己填的一份作答,开着"收集邮箱";学生填的作答、不收集邮箱的表单、
+  上面四种以外的题型都还没有实测。`FormsWeb.create()`(新建表单)只在浏览器里重放过,没有用这种 Cookie 重跑。
+
 ## 返回值速查
 
 | 方法 | 返回 |
@@ -329,7 +446,7 @@ cls.set_missing_work_grade(course, enabled=before["enabled"], percent=before["pe
 | `students()` | `{"user_id", "name", "email", "photo_url"}` |
 | `topics()` / `ensure_topic()` | `{"topic_id", "name", "updated_ms"}` |
 | `create_*()` / `update_*()` / `publish()` | `{"item_id", "course_id", "title", "state"}` |
-| `classwork()` / `assignments()` / `questions()` / `materials()` / `announcements()` / `item()` | `{"item_id", "kind", "title", "text", "state", "topic_id", "points", "due", "due_has_time", "attachment_ids"}`,提问另有 `"choices"` |
+| `classwork()` / `assignments()` / `questions()` / `materials()` / `announcements()` / `item()` | `{"item_id", "kind", "title", "text", "state", "topic_id", "points", "due", "due_has_time", "attachment_ids"}`,提问另有 `"choices"`、`"show_classmates"`、`"allow_edit"` |
 | `submissions()` / `my_submission()` / `turn_in()` / `unsubmit()` / `answer_question()` / `return_work()` / `set_draft_grade()` | 提交记录:`{"student_id", "item_id", "state", "state_code", "updated_ms", "turned_in_ms", "answer", "answer_type", "attachments", "grade", "draft_grade", "grade_history", "raw"}` |
 | `question_summary()` | `{选项: 选它的人数}` |
 | `me()` | `{"email", "user_id"}` |
@@ -370,7 +487,7 @@ from google_classroom_api import ReauthRequired, StreamItemRejected, WebProtocol
 try:
     cls.courses()
 except ReauthRequired:
-    ...     # Cookie 过期或不完整:重新导出一份
+    ...     # Cookie 过期或不完整:重新取得一份
 except StreamItemRejected as refused:
     ...     # Classroom 拒绝了这次写入,什么都没改;refused.status 是服务器给的状态
 except WebProtocolError:
@@ -379,9 +496,9 @@ except WebProtocolError:
 
 | 异常 | 什么时候 |
 |---|---|
-| `ReauthRequired` | Cookie 过期或不完整,被 Google 重定向去登录 |
+| `ReauthRequired` | Cookie 过期或不完整,被 Google 重定向去登录;续期过的文件留在别处的旧副本也会这样 |
 | `StreamItemRejected` | 新建 / 修改 / 删除被服务器拒绝。Classroom 这时照样返回 HTTP 200,只在回复里带一个错误状态;库会检查它,不会把被拒绝的操作报告成成功 |
-| `WebProtocolError` | 回复的格式和预期不符;表单链接不被认作表单;一个分区里超过 100 条(翻页还没做);`account=` 的序号下没有登录的账号;替别人交作业。`StreamItemRejected` 是它的子类 |
+| `WebProtocolError` | 回复的格式和预期不符;表单链接不被认作表单;`account=` 的序号下没有登录的账号;替别人交作业。`StreamItemRejected` 是它的子类 |
 | `LookupError` | `item()` / `update_*()` / `publish()` 找不到这个 id(不存在或已删除) |
 | `NotImplementedError` | 用了 `student_ids`(只发给指定学生,还没做) |
 | `ValueError` | 截止时间没带时区;拿作业的 id 去调 `update_question` 之类;单选题的答案不在选项里 |
@@ -390,7 +507,7 @@ except WebProtocolError:
 
 ## 验证到什么程度
 
-- **真机验证**:用导出的 Cookie、在浏览器之外,用本库对真实的 Google Classroom 服务器发请求并读回结果确认。
+- **真机验证**:用 Cookie 文件、在浏览器之外,用本库对真实的 Google 服务器发请求并读回结果确认。
   仓库里的 `tests/live` 就是这些验证,可以对你自己的测试班重跑。
 - **未完成**:还没有弄清楚请求该怎么发,调用会报错。
 
@@ -400,8 +517,9 @@ except WebProtocolError:
 | 花名册(学生 id、姓名、邮箱) | `students` | 真机验证 |
 | 主题:列出 / 新建(按名字复用)/ 改名 / 删除 | `topics` / `ensure_topic` / `rename_topic` / `delete_topic` | 真机验证 |
 | 作业:新建(整班)、主题、截止日期、分值、修改、发布、删除 | `create_assignment` / `update_assignment` / `publish` / `delete_assignment` | 真机验证 |
-| 作业附 Google 表单、附链接 | `form_url=` / `link_urls=` | 真机验证 |
-| 提问:简答 / 单选,新建、修改、发布、删除 | `create_question` / `update_question` / `publish` / `delete_question` | 真机验证 |
+| 作业附 Google 表单、附链接、附云端硬盘文件(三种共享方式) | `form_url=` / `link_urls=` / `drive_files=` | 真机验证 |
+| 列表自动翻页(课业、信息流、评论超过一页时逐页取完) | 所有列出类方法 | 真机验证(用很小的页大小对照过;课程列表和提交记录在测试班里只有一行,出不了第二页) |
+| 提问:简答 / 单选,新建、修改、发布、删除;"互相可见"和"可修改回答"两个开关 | `create_question` / `update_question` / `publish` / `delete_question` | 真机验证 |
 | 资料:新建(可附链接)、修改、发布、删除 | `create_material` / `update_material` / `publish` / `delete_material` | 真机验证 |
 | 公告:新建、修改、发布、列出草稿和已发布的、删除 | `create_announcement` / `update_announcement` / `publish` / `announcements` / `delete_announcement` | 真机验证 |
 | 列出课业(含草稿、分值、截止日期、附件 id),读单条 | `classwork` / `assignments` / `questions` / `materials` / `item` | 真机验证 |
@@ -411,7 +529,10 @@ except WebProtocolError:
 | 学生端:读自己的提交、标记完成、取消提交、答简答题和单选题 | `my_submission` / `turn_in` / `unsubmit` / `answer_question` | 真机验证 |
 | 学生端:加链接、新建文档 / 幻灯片 / 表格 / 绘图、加云端硬盘文件、移除附件;老师读到学生的附件 | `add_link` / `add_new_file` / `add_drive_file` / `remove_attachment` / `submissions` | 真机验证 |
 | 评论:课程评论和私下评论的发表、列出、删除(老师、学生两边) | `add_class_comment` / `class_comments` / `add_private_comment` / `private_comments` / `delete_*_comment` | 真机验证 |
-| 从导出文件里选用某一个账号 | `account=` / `me` | 真机验证 |
+| 从导出文件里选用某一个账号 | `account=` / `me` | 真机验证(办法 B 导出的文件) |
+| 在登录窗口里登录并取得 Cookie;浏览器资料里的登录过期时拒绝覆盖原文件 | `python -m google_classroom_api.login` | 真机验证(Windows 上的 Chrome,一个账号) |
+| 续期并写回文件;共用一份文件的程序自动换上新令牌 | `keep_alive=True` / `python -m google_classroom_api.renew` | 真机验证(办法 A 的会话;连续观察约一小时) |
+| Google 表单:读题目、读每份作答的逐题答案和得分;增删改题;测验和作答设置 | `google_classroom_api.web.FormsWeb` | 真机验证(只对办法 A 的 Cookie;作答只有表单主人自己填的一份) |
 | 缺交作业默认成绩 开 / 关 / 百分比 | `missing_work_grade` / `set_missing_work_grade` | 真机验证 |
 | 写入被服务器拒绝时报错 | `StreamItemRejected` | 真机验证 |
 | **只发给指定学生** | `create_assignment(student_ids=...)` | **未完成**,调用会报错而不会误发给全班 |
@@ -420,14 +541,15 @@ except WebProtocolError:
 
 ## 做不了的和还没做的,以及原因
 
-**用 Cookie 做不了(已实测):**
+**用办法 B 导出的 Cookie 做不了(已实测):**
 
-- **Google 表单的内容。** 用导出不到半小时、Classroom 还照常能用的 Cookie,以表单主人的身份打开编辑页,会被当成没登录、退回到公开填写页;下载作答数据返回 401。
-  所以表单的题目没法编辑、学生在表单里的作答也读不到(把现成的表单附到作业上不受影响,那走的是 Classroom)。
-  **想只靠 Cookie 拿到逐题答案,可以用 Classroom 自带的提问**:一道题发一条提问,学生在 Classroom 里作答,用 `submissions()` 读每个人的答案。
+- **读写 Google 表单的内容。** 用导出不到半小时、Classroom 还照常能用的 Cookie,以表单主人的身份打开编辑页,
+  会被当成没登录、退回到公开填写页;下载作答数据返回 401。**改用办法 A 取得的 Cookie 就可以**,见 [Google 表单](#google-表单题目和每道题的作答)。
+  只有导出的 Cookie 时,想拿到逐题答案可以用 Classroom 自带的提问:一道题发一条提问,学生在 Classroom 里作答,用 `submissions()` 读每个人的答案。
   仓库里 `forms.py` / `formbuilder.py` / `oauth_backends.py` 是为以后走官方 API 保留的代码,当前对外接口不依赖它们。
-- **学生从电脑上传文件。** 上传发生在 Google 云端硬盘的窗口里,导出的 Cookie 进不了云端硬盘。见"学生这一侧"里的说明。
-- **给导出的 Cookie 续期。** 见"Cookie 的保管和有效期"。
+- **学生从电脑上传文件。** 上传发生在 Google 云端硬盘的窗口里。办法 B 导出的 Cookie 进不了云端硬盘;办法 A 的能打开云端硬盘(实测),
+  但上传用的请求还没有抓。见"学生这一侧"里的说明。
+- **续期。** 见"两种 Cookie 各能用多久"。
 
 **需要第二个学生才能做:**
 
@@ -438,9 +560,7 @@ except WebProtocolError:
 
 **还没做:**
 
-- 提问编辑器里的三个勾选项(学生可以互相回复 / 可以修改答案 / 可以看全班汇总)保持默认,还不能改。
-- 老师给作业附表单以外的云端硬盘文件。
-- 翻页:一个主题分区、信息流、提交记录、评论各自超过 100 条时库会报错,而不是悄悄只返回前 100 条。
+- 学生在提问下面互相回复、测验作业、成绩类别和总成绩的计算方式、单独把某份作业标成缺交。
 
 协议细节和每一项的验证记录见 [`docs/private-classroom-protocol.md`](docs/private-classroom-protocol.md)。
 
@@ -470,6 +590,8 @@ $env:GCA_COOKIE_FILE="gca-cookies.txt"; $env:GCA_LIVE_COURSE_ID="<测试班的�
 | 环境变量 | 作用 |
 |---|---|
 | `GCA_LIVE_FORM_ID=<表单的文件 id>` | 连"附表单"一起验证 |
+| `GCA_WEB_FORMS=1` | 加上 `-k TestForm`,验证表单的读写(要同时给 `GCA_LIVE_FORM_ID`)。会改这份表单的设置再改回去、加一道题再删掉;只有办法 A 的 Cookie 能过 |
+| `GCA_LIVE_RENEW=1` | 加上 `-k TestKeepAlive`,验证续期。**会真的续期**,结束时把最新的 Cookie 写回 `GCA_COOKIE_FILE`;其中一项要等一到三分钟(两次续期之间得隔开);只对办法 A 的 Cookie 有意义 |
 | `GCA_LIVE_PUBLISH=1` | 连"发布"一起验证。**会真的通知班里的学生**,只在没有真实学生的测试班里开 |
 | `GCA_LIVE_STUDENT_ACCOUNT=<序号>` | 再加上 `-k "TestClassroom or TestTeacherAndStudent"`,跑"老师发布 → 学生完成 → 老师发还"的整圈。需要同一个浏览器里登录着测试班的一名测试学生,序号是他的 Classroom 地址栏里 `/u/` 后面的数字;同时要开 `GCA_LIVE_PUBLISH=1` |
 

@@ -17,10 +17,12 @@ cookies. No OAuth client, no Google Cloud project, no browser at run time::
     cls.set_missing_work_grade(course, enabled=True, percent=50)
     cls.delete_assignment(course, a["item_id"])
 
-Google Forms is not covered yet: Google binds the Docs/Forms editing session to
-the device, so exported cookies cannot drive the form editor outside a browser.
-The official-API Forms code in this package (``forms``, ``formbuilder``,
-``oauth_backends``) is kept for that later work.
+Google Forms is not part of this facade yet. ``google_classroom_api.web.FormsWeb``
+reads and edits a form through the editor's private protocol; it works with the
+cookies written by ``python -m google_classroom_api.login`` and was refused with
+cookies exported from an everyday Chrome (see the README). The official-API
+Forms code in this package (``forms``, ``formbuilder``, ``oauth_backends``) is
+kept for later work.
 """
 
 from __future__ import annotations

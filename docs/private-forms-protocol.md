@@ -1,21 +1,33 @@
 # Google Forms editor: private web protocol (reverse-engineered)
 
-> **Live-test finding (2026-11-22): the Forms editor is session-bound and does
-> not work from replayed cookies.** With cookies exported from a signed-in
-> Chrome profile, a plain `GET /forms/u/0/d/{id}/edit` from a non-browser
-> client is redirected to the read-only `/viewform`, and `GET …/create` is
-> redirected to the sign-in page — even though the *same* account opens the
-> editor normally in the browser. This was reproduced with a fresh export
-> (rotated `__Secure-1PSIDTS`/`__Secure-1PSIDCC`) and with a full set of
-> browser request headers; neither helped. Classroom's private endpoints, by
-> contrast, accepted the same cookies for both reads and writes.
+> **Which cookies work (two live findings).**
 >
-> So Google binds the Docs/Forms **write** surface to the browser session
-> (device/session binding, its anti-cookie-theft mechanism). Everything below
-> was captured and replayed **inside the live browser page**, where the session
-> is honoured. It cannot be driven headless from exported cookies. A headless
-> client that needs to create or edit Forms must use OAuth and the official
-> Forms API (which lacks the private-only settings — see section 8).
+> *2026-11-22, cookies exported from the everyday Chrome with an extension:*
+> a plain `GET /forms/u/0/d/{id}/edit` from a non-browser client was
+> redirected to the read-only `/viewform`, and `GET …/create` to the sign-in
+> page, although the same account opened the editor normally in the browser.
+> Reproduced with a fresh export and with a full set of browser request
+> headers. Classroom's private endpoints accepted the same cookies.
+>
+> *2026-11-28, cookies written by `python -m google_classroom_api.login`*
+> (a sign-in in a separate browser profile started with device binding
+> switched off):
+> the editor opens outside a browser. `GET …/edit` answers with a redirect to
+> `accounts.google.com/ServiceLogin`, which, followed with the same cookies,
+> comes back to the editor page. The three live tests in `tests/live`
+> (`TestForm`) passed with them: settings written and read back, a question
+> added, moved, rewritten and deleted with its ids kept, responses listed and
+> read with their per-question answers.
+>
+> Nothing was missing from the export: one taken the same day with the same
+> extension also held the cookies of `accounts.google.com`, `docs.google.com`
+> and `drive.google.com`. What it had and the helper's file has not are the
+> short-lived tokens of a device-bound session (`__Secure-1PSIDRTS`,
+> `__Secure-3PSIDRTS`, `__Host-GAPSTS`). That the binding is what Forms
+> objects to is the likely reading, not something that was isolated.
+>
+> Everything below was captured and first replayed **inside the live browser
+> page** on 2026-11-22.
 
 
 Captured 2026-11-22 from the live Forms editor in Chrome, with a personal

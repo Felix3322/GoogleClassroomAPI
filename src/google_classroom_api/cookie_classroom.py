@@ -48,15 +48,20 @@ class Classroom:
         self._c = ClassroomWeb(session, language=language, account=account)
 
     @classmethod
-    def from_cookie_file(cls, path: str, **kwargs) -> "Classroom":
-        """Open with a Netscape ``cookies.txt`` exported from the browser.
+    def from_cookie_file(cls, path: str, *, keep_alive: bool = False, **kwargs) -> "Classroom":
+        """Open with a Netscape ``cookies.txt`` (exported, or written by the sign-in helper).
 
         If that browser is signed in to several Google accounts, the file holds
         all of them. ``account=<n>`` picks one: it is the number in the web
         app's address bar, ``classroom.google.com/u/<n>/…``. Without it the
         default account (number 0) is used. :meth:`me` tells which one you got.
+
+        ``keep_alive=True`` renews the session token every ten minutes of use
+        and writes it back to the file (see ``WebSession.from_cookie_file``).
+        It is meant for cookies from ``python -m google_classroom_api.login``;
+        cookies exported from an everyday Chrome are never given a new token.
         """
-        return cls(WebSession.from_cookie_file(path), **kwargs)
+        return cls(WebSession.from_cookie_file(path, keep_alive=keep_alive), **kwargs)
 
     def me(self) -> dict:
         """``{email, user_id}`` of the account this object acts as."""
@@ -145,6 +150,7 @@ class Classroom:
     def _rewrite(self, course_id: Id, item_id: Id, kind: Optional[str], *, title: Any = UNCHANGED,
                  text: Any = UNCHANGED, points: Any = UNCHANGED, topic: Any = UNCHANGED,
                  due: Any = UNCHANGED, due_has_time: bool = True, choices: Any = UNCHANGED,
+                 show_classmates: Any = UNCHANGED, allow_edit: Any = UNCHANGED,
                  publish: bool = False) -> dict:
         """Classroom's update call replaces the whole item, so read it first and
         send back everything that was not asked to change — attachments included."""
@@ -170,7 +176,11 @@ class Classroom:
                       publish=published)
         if kind == KIND_QUESTION:
             choices = (now.get("choices") or ()) if choices is UNCHANGED else (choices or ())
-            return self._c.update_question(course_id, item_id, title, choices=choices, **common)
+            switches = {
+                "show_classmates": now.get("show_classmates", True) if show_classmates is UNCHANGED else show_classmates,
+                "allow_edit": now.get("allow_edit", False) if allow_edit is UNCHANGED else allow_edit,
+            }
+            return self._c.update_question(course_id, item_id, title, choices=choices, **switches, **common)
         return self._c.update_assignment(course_id, item_id, title, **common)
 
     def publish(self, course_id: Id, item_id: Id) -> dict:
@@ -180,11 +190,14 @@ class Classroom:
     # --- assignments ----------------------------------------------------------------
 
     def _attachments(self, course_id: Id, item_id: int, kind: str, form_url: Optional[str],
-                     link_urls: Sequence[str]) -> list[int]:
+                     link_urls: Sequence[str], drive_files: Sequence[Any] = ()) -> list[int]:
         """Attach to a draft that was just created; if that fails the draft is removed
         again, so a failed call leaves nothing behind."""
         try:
             ids = [int(self._c.attach_form(course_id, item_id, form_url))] if form_url else []
+            for entry in drive_files:
+                file, share = (entry, "view") if isinstance(entry, str) else entry
+                ids.append(int(self._c.attach_drive_file(course_id, item_id, file, share)))
             return ids + [int(self._c.attach_link(course_id, item_id, url)) for url in link_urls]
         except Exception:
             self._c.delete_item(course_id, item_id, kind)
@@ -202,6 +215,7 @@ class Classroom:
         due_has_time: bool = True,
         form_url: Optional[str] = None,
         link_urls: Sequence[str] = (),
+        drive_files: Sequence[Any] = (),
         publish: bool = True,
         student_ids: Optional[Sequence[str]] = None,
     ) -> dict:
@@ -210,6 +224,11 @@ class Classroom:
 
         ``publish=False`` leaves it as a draft students cannot see. Returns
         ``{item_id, title, state}``.
+
+        ``drive_files`` attaches files from your Drive (Docs, Slides, Sheets,
+        PDFs, …): each entry is the file's link, or ``(link, share)`` with
+        ``share`` one of ``"view"`` (the default), ``"edit"`` or ``"copy"`` — a
+        copy for each student.
 
         ``form_url`` must be the form's own link, ``…/forms/d/<fileId>/edit``:
         Classroom does not recognise the public responder link
@@ -225,7 +244,7 @@ class Classroom:
         draft = self._c.create_assignment(course_id, title, instructions=instructions, points=points,
                                           topic_id=topic_id, due=due, due_has_time=due_has_time)
         item_id = int(draft["item_id"])
-        attachments = self._attachments(course_id, item_id, KIND_ASSIGNMENT, form_url, link_urls)
+        attachments = self._attachments(course_id, item_id, KIND_ASSIGNMENT, form_url, link_urls, drive_files)
         if not (publish or attachments):
             return draft
         return self._c.update_assignment(course_id, item_id, title, instructions=instructions,
@@ -272,22 +291,31 @@ class Classroom:
         topic: Optional[str] = None,
         due: Optional[datetime] = None,
         due_has_time: bool = True,
+        show_classmates: bool = True,
+        allow_edit: bool = False,
         publish: bool = True,
     ) -> dict:
         """Ask the class a question: short answer, or multiple choice when ``choices`` is given.
 
         ``publish=False`` leaves it as a draft students cannot see. Returns
         ``{item_id, title, state}``.
+
+        ``show_classmates`` is the composer's first checkbox: students see and
+        reply to each other's answers (short answer) or see the class summary
+        (multiple choice). ``allow_edit`` lets students change a short answer
+        after turning it in. The defaults are the composer's.
         """
         topic_id = self.ensure_topic(course_id, topic)["topic_id"] if topic else None
         draft = self._c.create_question(course_id, question, choices=choices, instructions=instructions,
                                         points=points, topic_id=topic_id, due=due,
-                                        due_has_time=due_has_time)
+                                        due_has_time=due_has_time, show_classmates=show_classmates,
+                                        allow_edit=allow_edit)
         if not publish:
             return draft
         return self._c.update_question(course_id, int(draft["item_id"]), question, choices=choices,
                                        instructions=instructions, points=points, topic_id=topic_id,
-                                       due=due, due_has_time=due_has_time, publish=True)
+                                       due=due, due_has_time=due_has_time, publish=True,
+                                       show_classmates=show_classmates, allow_edit=allow_edit)
 
     def update_question(
         self,
@@ -301,6 +329,8 @@ class Classroom:
         topic: Any = UNCHANGED,
         due: Any = UNCHANGED,
         due_has_time: bool = True,
+        show_classmates: Any = UNCHANGED,
+        allow_edit: Any = UNCHANGED,
         publish: bool = False,
     ) -> dict:
         """Change a question. Only what you pass changes.
@@ -309,7 +339,8 @@ class Classroom:
         """
         return self._rewrite(course_id, item_id, KIND_QUESTION, title=question, text=instructions,
                              points=points, topic=topic, due=due, due_has_time=due_has_time,
-                             choices=choices, publish=publish)
+                             choices=choices, show_classmates=show_classmates, allow_edit=allow_edit,
+                             publish=publish)
 
     def delete_question(self, course_id: Id, item_id: Id) -> None:
         """Delete a question or question draft of either type."""
@@ -319,7 +350,7 @@ class Classroom:
 
     def create_material(self, course_id: Id, title: str, *, description: str = "",
                         topic: Optional[str] = None, link_urls: Sequence[str] = (),
-                        publish: bool = True) -> dict:
+                        drive_files: Sequence[Any] = (), publish: bool = True) -> dict:
         """Create a material (reading, links) on the Classwork page.
 
         ``publish=False`` keeps it a draft. Returns ``{item_id, title, state}``.
@@ -327,7 +358,7 @@ class Classroom:
         topic_id = self.ensure_topic(course_id, topic)["topic_id"] if topic else None
         draft = self._c.create_item(KIND_MATERIAL, course_id, title, text=description, topic_id=topic_id)
         item_id = int(draft["item_id"])
-        attachments = self._attachments(course_id, item_id, KIND_MATERIAL, None, link_urls)
+        attachments = self._attachments(course_id, item_id, KIND_MATERIAL, None, link_urls, drive_files)
         if not (publish or attachments):
             return draft
         return self._c.update_item(KIND_MATERIAL, course_id, item_id, title, text=description,

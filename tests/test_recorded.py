@@ -923,10 +923,12 @@ def test_a_listed_assignment_carries_points_due_date_topic_and_attachments():
     from datetime import datetime, timedelta, timezone
     details = cw.entry_details(full_draft())
     assert details == {"points": 7, "due_has_time": True, "attachment_ids": [str(ATTACHMENT)], "topic_id": TOPIC,
-                       "due": datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(milliseconds=DUE_MS)}
+                       "due": datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(milliseconds=DUE_MS),
+                       "show_classmates": None, "allow_edit": None}
     bare = [2, [listed_item(ITEM, "GCA probe keep (renamed)", [3]), COURSEWORK_BARE, None, None, [2, 2]]]
     assert cw.entry_details(bare) == {"points": 100, "due": None, "due_has_time": False,
-                                      "attachment_ids": [], "topic_id": None}
+                                      "attachment_ids": [], "topic_id": None,
+                                      "show_classmates": None, "allow_edit": None}
 
 
 def test_a_due_date_survives_the_round_trip_to_the_millisecond():
@@ -1320,3 +1322,187 @@ def test_a_new_presentation_equals_the_descriptor_the_students_page_sent():
         '[null,null,null,2,"application/vnd.google-apps.presentation",' + NULLS(9)
         + ',[],null,null,-10621458850,null,null,1]')
     assert cw.NEW_FILE_MIME["doc"] == cw.NEW_DOCUMENT_MIME
+
+
+# --- recorded: paging -----------------------------------------------------------------------
+#
+# Replayed on 2026-11-23 against a Classwork section whose content was known: asked for two
+# rows, the server answered ["hrcw.qr", [true, ["<token>"]], rows]; the same call with that
+# token in slot 1 of the first argument returned exactly the next two rows, and [false] ended
+# the list. (The token is replaced here; a real one is 44 characters of base64.)
+
+def test_a_list_is_followed_page_by_page_with_the_token_in_slot_one():
+    first = [2, [listed_item(ITEM, "one", [3]), [None], None, None, [2, 2]]]
+    second = [2, [listed_item(ATTACHMENT, "two", [3]), [None], None, None, [2, 2]]]
+    transcript, web = classroom(reply("ZZFlc", '["hrt.qr",null,[]]'),
+                                reply("dpT4Vd", json.dumps(["hrcw.qr", [True, ["PAGE-TOKEN"]], [first]])),
+                                reply("dpT4Vd", json.dumps(["hrcw.qr", [False], [second]])))
+    assert [r["title"] for r in web.list_classwork(COURSE)] == ["one", "two"]
+    assert json.loads(rpc_arguments(transcript, 2, "dpT4Vd"))[0] == [100, None, 2, 0]
+    assert json.loads(rpc_arguments(transcript, 3, "dpT4Vd"))[0] == [100, "PAGE-TOKEN", 2, 0]
+
+
+def test_the_page_token_is_read_from_the_recorded_shapes():
+    assert cw.next_page_token(["hrcw.qr", [False], []]) is None
+    assert cw.next_page_token(["hrt.qr", None, []]) is None, "topics answer without a paging block"
+    assert cw.next_page_token(["hrcw.qr", [True, ["PAGE-TOKEN"]], []]) == "PAGE-TOKEN"
+    with pytest.raises(WebProtocolError):
+        cw.next_page_token(["hrcw.qr", [True], []])     # "more" without a token must not end the list quietly
+
+
+def test_every_list_builder_takes_the_token_in_the_same_place():
+    assert cw.stream_query_arguments(COURSE, [2], None, [2], 10, "T")[0] == [10, "T", 1, 0]
+    assert cw.list_comments_arguments(COURSE, ITEM, page_size=5, page_token="T")[0] == [5, "T", 1, 0]
+    assert cw.course_list_arguments(7, "T")[0] == [7, "T", 1, 0]
+    assert cw.course_list_arguments()[0] == [100, None, 1, 0], "the home page's own first request"
+
+
+# --- recorded: the question composer's checkboxes ---------------------------------------------
+#
+# Captured by ticking them one at a time in a question draft: the update after unticking
+# "students can reply to each other" and the one after ticking "students can edit their answer"
+# were both 1546 characters long and differed only in the coursework block.
+
+def question_update(**switches) -> str:
+    item = cw.stream_item(COURSE, "GCA checkbox capture", item_id=ITEM,
+                          client_uuid="D754C248-4BB6-49A7-8831-66359D6A1204")
+    return envelope("F7Tqub", cw.update_question_arguments(item, **switches))
+
+
+def test_the_question_switches_sit_where_the_composer_put_them():
+    replies_off = question_update(show_classmates=False)
+    assert len(replies_off) == 1546, "the real request was 1546 characters long"
+    assert "[null,null,0,100,0,1,[1],null,null,[null,0],null,0],[1,[]]" in replies_off
+    edit_on = question_update(show_classmates=False, allow_edit=True)
+    assert len(edit_on) == 1546
+    assert "[null,null,0,100,1,1,[1],null,null,[null,0],null,0],[1,[]]" in edit_on
+    assert "[null,null,0,100,0,1,[2],null,null,[null,0],null,0],[1,[]]" in question_update(), "the composer's defaults"
+
+
+def test_the_switches_are_read_back_from_a_listed_question():
+    # Coursework blocks as the real listing returned them for the draft left in the composer
+    # (summary visible, answers editable) and for a question with both switched the other way.
+    def listed(block):
+        return [5, None, None, [listed_item(ITEM, "q", [3]), block, [2, None, [["A"]]]]]
+    open_block = [None, 1795407700000, False, 100, True, 1, [2], None, None, [1, False]]
+    closed_block = [None, 1795407700000, False, 100, False, 1, [1], None, None, [1, False]]
+    assert (cw.entry_details(listed(open_block))["show_classmates"], cw.entry_details(listed(open_block))["allow_edit"]) == (True, True)
+    assert (cw.entry_details(listed(closed_block))["show_classmates"], cw.entry_details(listed(closed_block))["allow_edit"]) == (False, False)
+
+
+# --- recorded: Drive files attached by the teacher --------------------------------------------
+#
+# Captured in the assignment composer: attaching a Google Doc (n5QGnd, 392 characters with a
+# 44-character Drive id) and switching the "file sharing" dropdown to "students can edit"
+# (oIjEHf, 415 characters) and to "make a copy for each student".
+
+DRIVE_ID = "D" * 44
+KIX = "application/vnd.google-apps.kix"
+
+
+def test_attaching_a_drive_file_equals_the_request_the_composer_sent():
+    text = envelope("n5QGnd", cw.attach_drive_file_arguments(COURSE, ITEM, DRIVE_ID, KIX))
+    assert len(text) == 392, "the real request was 392 characters long"
+    assert text.startswith('[[["n5QGnd","[[[null,null,\\"' + DRIVE_ID + '\\",2,\\"' + KIX + '\\",' + NULLS(9)
+                           + ',[null,2],null,null,null,null,null,1],null,[[222222222222,[111111111111]]]],[[null,1,1,1,1,1,')
+
+
+def test_changing_the_share_mode_equals_the_request_the_dropdown_sent():
+    text = envelope("oIjEHf", cw.share_mode_arguments(COURSE, ITEM, ATTACHMENT, DRIVE_ID, KIX, "edit"))
+    assert len(text) == 415, "the real request was 415 characters long"
+    assert text.startswith('[[["oIjEHf","[[[null,null,\\"' + DRIVE_ID + '\\",2,\\"' + KIX + '\\",' + NULLS(9)
+                           + ',[null,3],null,null,null,null,null,1],null,[[222222222222,[111111111111]],555555555555]],'
+                           '[[1,1,1]],[[null,1,1,1,1,1,')
+    assert cw.share_mode_arguments(COURSE, ITEM, ATTACHMENT, DRIVE_ID, KIX, "copy")[0][0][14] == [None, 1]
+    assert cw.drive_file_descriptor(DRIVE_ID, KIX)[14] == [None, 2], "view is the composer's default"
+    with pytest.raises(ValueError):
+        cw.drive_file_descriptor(DRIVE_ID, KIX, "everyone")
+
+
+# --- the sign-in helper: the cookie file it writes ----------------------------------------------
+
+def test_cookies_from_the_browser_are_written_in_the_netscape_format_the_session_reads():
+    import http.cookiejar
+    import tempfile
+
+    from google_classroom_api import login
+    cookies = [   # as DevTools' Storage.getCookies reports them
+        {"name": "SID", "value": "abc", "domain": ".google.com", "path": "/", "expires": 1900000000.5,
+         "secure": False, "httpOnly": False, "session": False},
+        {"name": "__Host-GAPS", "value": "x", "domain": "accounts.google.com", "path": "/", "expires": -1,
+         "secure": True, "httpOnly": True, "session": True},
+        {"name": "other", "value": "y", "domain": ".example.com", "path": "/", "expires": -1, "secure": False,
+         "session": True},
+    ]
+    assert [c["name"] for c in cookies if login._is_google(c)] == ["SID", "__Host-GAPS"]
+    text = login.netscape_lines([c for c in cookies if login._is_google(c)])
+    assert text.splitlines()[-2:] == [".google.com\tTRUE\t/\tFALSE\t1900000000\tSID\tabc",
+                                      "accounts.google.com\tFALSE\t/\tTRUE\t0\t__Host-GAPS\tx"]
+    with tempfile.TemporaryDirectory() as folder:
+        path = folder + "/cookies.txt"
+        login.save_cookies([c for c in cookies if login._is_google(c)], path)
+        jar = http.cookiejar.MozillaCookieJar(path)
+        jar.load(ignore_discard=True, ignore_expires=True)
+        assert sorted((c.name, c.domain, c.secure) for c in jar) == [
+            ("SID", ".google.com", False), ("__Host-GAPS", "accounts.google.com", True)]
+
+
+# --- keep-alive: what happens on disk (no server involved) --------------------------------------
+#
+# Measured on 2026-11-28 with a session from the sign-in helper: every renewal issued a new
+# token, and the token a renewal replaced stopped working after the renewal that followed. So
+# whoever shares a cookie file has to use the newest token in it, and renewals must not overlap.
+
+def cookie_file_with_token(path, token):
+    from google_classroom_api import login
+    login.save_cookies([{"name": "__Secure-1PSIDTS", "value": token, "domain": ".google.com", "path": "/",
+                         "expires": 1900000000, "secure": True, "session": False}], str(path))
+
+
+def test_a_session_follows_its_cookie_file_when_another_process_rewrites_it(tmp_path):
+    import os
+
+    from google_classroom_api.web.session import WebSession
+    path = tmp_path / "gca-cookies.txt"
+    cookie_file_with_token(path, "one")
+    session = WebSession.from_cookie_file(str(path))
+    assert session._token() == "one" and session._reload_if_newer() is False
+    cookie_file_with_token(path, "two")
+    os.utime(path, (1900000000, 1900000000))     # whatever the clock's resolution, the file is newer
+    assert session._reload_if_newer() is True and session._token() == "two"
+    assert session._reload_if_newer() is False
+
+
+def test_only_one_process_at_a_time_takes_the_turn_to_renew(tmp_path):
+    import os
+
+    from google_classroom_api.web.session import KEEP_ALIVE_EVERY, WebSession
+    path = tmp_path / "gca-cookies.txt"
+    cookie_file_with_token(path, "one")
+    first = WebSession.from_cookie_file(str(path), keep_alive=True)
+    second = WebSession.from_cookie_file(str(path), keep_alive=True)
+    assert first._renew_every == KEEP_ALIVE_EVERY and first._cookie_file == str(path), "keep_alive saves back"
+    lock = first._renewal_turn()
+    assert lock == str(path) + ".lock" and second._renewal_turn() is None
+    os.remove(lock)
+    assert second._renewal_turn() == lock
+    os.utime(lock, (1, 1))                       # left behind long ago by a process that died
+    assert first._renewal_turn() == lock, "a stale lock is taken over"
+
+
+def test_saving_writes_the_whole_jar_and_leaves_no_temporary_file(tmp_path):
+    import http.cookiejar
+    import os
+
+    from google_classroom_api.web.session import WebSession
+    path = tmp_path / "gca-cookies.txt"
+    cookie_file_with_token(path, "one")
+    session = WebSession.from_cookie_file(str(path), save_back=True)
+    for cookie in session._client.cookies.jar:
+        cookie.value = "two"
+    session.save()
+    jar = http.cookiejar.MozillaCookieJar(str(path))
+    jar.load(ignore_discard=True, ignore_expires=True)
+    assert [(c.name, c.value) for c in jar] == [("__Secure-1PSIDTS", "two")]
+    assert os.listdir(tmp_path) == ["gca-cookies.txt"]
+    assert WebSession.from_cookie_file(str(path))._cookie_file is None, "without save_back nothing is written"

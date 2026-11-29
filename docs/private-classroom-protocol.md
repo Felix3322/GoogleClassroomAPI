@@ -168,8 +168,24 @@ outside a browser**, against a class with one student.
 `section = ["topicId", [courseId]], flag = 0`. The web app sends one call per
 section with `pageSize = 10`; `100` was replayed and accepted. The reply is
 `["hrcw.qr", [hasMore], [[2, [streamItem, coursework, …]], …]]`, newest first;
-an empty section has no third element. Paging past the first page was not
-captured (the library raises if `hasMore` is true).
+an empty section has no third element.
+
+## Paging
+
+Every list call starts with `[pageSize, pageToken, n, 0]` and answers
+`["tag", paging, rows]`, where `paging` is `[false]` on the last page and
+`[true, ["<token>"]]` when there is more (the token is 44 characters of
+base64). Found by replaying against a section whose content was known, asking
+for two rows at a time: the same call with the token in slot 1 returns exactly
+the next rows. The token wrapped in a list, appended as a fifth element, or an
+offset in its place were refused or returned the first page again.
+
+Replayed with small pages against the same lists fetched at once: Classwork
+sections (`dpT4Vd`), the stream (`pONvgf`), class comments and private comments
+(`sLc6hf`) came back identical. Topics (`ZZFlc`) answered all three topics to
+a page size of 1, so that list is not paged, or not at this size. The course
+list (`gXtzob`) and submissions (`Zj93ge`) use the same first argument but had
+a single row in the test class, so a second page could not be produced.
 
 What a listed envelope carries (read back for a draft made with 7 points, a
 due date with a time, a topic and one link attachment):
@@ -407,7 +423,7 @@ Replayed:
 * a student deleting the teacher's class comment is refused (error `[7]`); a
   teacher can delete a student's.
 
-## Keeping an exported session alive (it cannot be done)
+## Keeping a session exported from an everyday Chrome alive (it cannot be done)
 
 The browser keeps itself signed in by posting to
 `https://accounts.google.com/RotateCookies` (body `[000,"-0000000000000000000"]`)
@@ -421,10 +437,75 @@ were checked against Classroom at each round. Both still answered about 113
 minutes after the export and both were redirected to the sign-in page at the
 next check, about 123 minutes after it. The twelve renewals before that did
 not issue a single new token and did not keep the renewed copy alive any
-longer than the untouched one. An earlier export was found dead after roughly
-two hours as well (not timed). So an exported session lasts about two hours
+longer than the untouched one. A later export still worked 93 minutes after it was taken
+and was signed out at 113; an earlier one was found dead after roughly two
+hours (not timed). So an exported session lasts about two hours
 and has to be exported again; whatever lets the browser keep its session does
 not travel with the cookies.
+
+The exports carried `__Secure-1PSIDRTS` / `__Secure-3PSIDRTS` (expiring a few
+minutes after the export) and `__Host-GAPSTS`: the tokens of a session bound
+to the device (Chrome's Device Bound Session Credentials).
+
+## A session from the sign-in helper: lifetime and renewal
+
+`python -m google_classroom_api.login` opens a browser window on a profile of
+its own, started with `--disable-features=DeviceBoundSessions,EnableBoundSessionCredentials`;
+the user signs in by hand and the cookies are read from the profile over
+DevTools (`Storage.getCookies`) after the window is closed. The file it wrote
+(Chrome on Windows, one account) held 23 cookies and none of the `…RTS` /
+`__Host-GAPSTS` tokens. Everything below was measured on 2026-11-28 with that
+one session, outside a browser.
+
+**Left alone.** The file was written and then neither used nor renewed for
+19 h 24 min; it was still signed in (Classroom, and the Forms editor, which
+exported cookies never opened — see `private-forms-protocol.md`). How much
+longer an unrenewed file lasts was not measured, because renewing started then.
+
+**RotateCookies issues a token every time.** 14 requests came back with a new
+`__Secure-1PSIDTS`: the first one 19.5 hours after the file was written, the
+others 57 seconds to 12.5 minutes after the one before. Sooner than that the
+answer is HTTP 429 and nothing changes: refused 3 s, 4 s and 24 s after a
+renewal.
+
+**Only the newest token and the one before it are accepted.**
+
+* The token replaced by a renewal kept working while nothing else was
+  renewed: checked every 30 s for 12.5 minutes, signed in every time.
+* At the next renewal it was signed out at once: signed in at the last check
+  before the renewal, redirected to `accounts.google.com/ServiceLogin` at the
+  check 3 s after it, while the token replaced by *that* renewal went on
+  working. Every token found two or more renewals behind was signed out
+  (five tokens: three of them two renewals behind, one six, one seven).
+* A token that is out stays out: following the redirect ends at
+  `accounts.google.com/v3/signin/accountchooser`, and RotateCookies sent with
+  it answers 401.
+* The previous token may also ask: RotateCookies sent with it (76 s after the
+  last renewal) issued a new token, and that one and the then-newest both
+  worked — until two more renewals had happened elsewhere.
+
+**The helper's own profile falls behind.** It still holds the token of the
+sign-in. After the file had been renewed, opening Classroom in that profile
+(windowless Chrome, same flags) ended on the account chooser. The helper
+therefore tries the cookies against Classroom before it writes them and leaves
+an existing file alone when they are signed out (replayed against that
+profile: exit 1, file unchanged).
+
+**What the library does with this.** `keep_alive` renews when the file has not
+been written for ten minutes and saves the cookies back; every session loaded
+from a file reloads it when it has changed on disk, so readers of a shared
+file move on to the new token. Live test: a reader that never renews kept
+working after two renewals of the file by another session, while a copy of
+the same cookies with no file to follow was signed out.
+
+Not measured: how long a session lasts when it is never renewed (more than 19
+hours), how many days renewing keeps one alive (renewals were watched for
+about an hour), several accounts in one helper session, other browsers and
+operating systems.
+
+With this session Drive and the Docs and Forms home pages also open outside a
+browser (`drive.google.com/drive/my-drive` → 200 after four redirects); with
+exported cookies Drive asked to sign in again.
 
 ## Several accounts in one browser
 
@@ -471,8 +552,8 @@ deleting the published item removed it.
 
 ## Questions
 
-A question's coursework block is an assignment's with `[2]` instead of `[1]`
-in slot 6. The question block is
+A question's coursework block is an assignment's with two of its slots used
+as switches (below). The question block is
 
 ```
 [1, []]                          short answer
@@ -486,10 +567,24 @@ multiple-choice question in one `n5NjMc` was replayed and read back. In a
 listing (`dpT4Vd`) a question comes back in the same envelope with its block,
 so the choices can be read from it.
 
-The three checkboxes of the composer ("students can reply to each other",
-"students can edit their answer", "students can see the class summary") were
-left at their defaults; where they are encoded is not known. Students'
-answers to a question have not been seen.
+The composer's checkboxes are two switches in the coursework block, captured
+by ticking them one at a time in a draft (each sent an `F7Tqub` update of 1546
+characters that differed in one value):
+
+```
+coursework = [dueMs, null, dueHasTime, points, EDIT, 1, [VISIBLE], null, null, [null,0], null, 0]
+VISIBLE  2  students see each other's answers: "students can reply to each other" on a
+            short-answer question, "students can see the class summary" on a multiple-choice one
+         1  they do not
+EDIT     1  "students can edit their answer" (offered for short-answer questions)
+         0  they cannot
+```
+
+The composer starts with `VISIBLE = 2`, `EDIT = 0`; an assignment always has
+`[1]` in that slot. Replayed: created with the switches the other way round,
+changed one at a time, and read back from the listing each time (the listing
+returns `EDIT` as a boolean). Students replying to each other's answers has
+not been looked at.
 
 ## Renaming and deleting a topic
 
@@ -508,6 +603,28 @@ its Drive id), then `F7Tqub` listing the returned attachment id in the body:
 the item has no text. Captured on a material; replayed on a material draft and
 on an assignment draft (one attachment read back each time). The listing's
 mask returns the attachment reference only, not the link itself.
+
+## Drive files attached by the teacher
+
+Captured in the assignment composer ("Create → Docs", which makes a new Doc
+with `pXE48e [[courseId], 1, null, null, mask]` and attaches it) and replayed
+with a file of the teacher's Drive:
+
+```
+u1xGoc ["https://docs.google.com/document/d/<id>/edit"]    -> … "<driveId>", 2, "<type>", …
+n5QGnd [[descriptor, null, [[itemId,[courseId]]]], [mask]]  -> the attachment, with its id
+descriptor = [null, null, "<driveId>", 2, "<type>", null×9, [null, SHARE], null×5, 1]
+SHARE  2  students can view the file (the composer's default)
+       3  students can edit the file
+       1  make a copy for each student
+```
+
+As with every attachment, the returned id is then listed in the item's next
+`F7Tqub`. The "file sharing" dropdown of an attachment that is already there
+sends `oIjEHf [[descriptor, null, [[itemId,[courseId]], attachmentId]], [[1,1,1]], [mask]]`
+with the new value; the reply carries the mode back in the same slot (replayed
+for all three). A link that Classroom does not resolve to a Drive file (kind
+2) is refused by the library rather than attached as something else.
 
 ## Stream queries
 
@@ -562,13 +679,12 @@ students.
 
 * Assigning to individual students (see above) — needs two students.
 * Returning several students of one item in one request — needs two students.
-* The question composer's three checkboxes, and students replying to each other's answers.
+* Students replying to each other's answers to a question.
 * Quiz assignments, grade import, marking a single piece of work as missing or done.
   ("Import grades" exists on the student-work page of an assignment with a Form but stayed
   hidden for the test assignment; it would give totals only, never the answers.)
 * The other class settings in the same record (overall grade calculation, grade categories, stream options).
-* A teacher attaching Drive files other than Forms, and how Classroom shares them.
-* Paging past the first 100 of anything.
+* A second page of the course list and of the submissions of one item (one row each in the test class).
 
 All calls above were replayed **outside a browser with exported cookies** (no
 browser page involved), which works for Classroom: unlike Docs, Forms and

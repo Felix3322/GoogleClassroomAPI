@@ -1,10 +1,10 @@
 """Reverse-engineered clients for the private web protocols of Google Forms and Classroom.
 
-Note the asymmetry Google's device-bound sessions force on us: the Classroom
-RPCs still accept exported cookies off-device (see :class:`WebClassroomBackend`),
-but the Forms editor does not, so :class:`FormsWeb`/:class:`FormEditor` only work
-inside a live browser session and are kept for experiments, not for the headless
-pipeline. Use the OAuth forms backend for anything headless.
+Which cookies work where (both measured): the Classroom RPCs accept cookies
+exported from an everyday Chrome as well as the ones written by
+``python -m google_classroom_api.login``; the Forms editor
+(:class:`FormsWeb`/:class:`FormEditor`) was refused with the exported ones and
+works with the ones from the sign-in helper.
 """
 
 from .backend import WebClassroomBackend
